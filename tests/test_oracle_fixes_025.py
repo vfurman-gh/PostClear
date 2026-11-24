@@ -153,6 +153,61 @@ class TestOracleFixes025(unittest.TestCase):
         ev = v_zero.step(seg)
         self.assertFalse(any(c.kind == CollisionKind.RAPID_INTO_STOCK for c in ev.collisions))
 
+    def test_f12_circular_preserves_full_circle_and_sweep_metadata(self) -> None:
+        """Task 029: context_parser copies fullCircle and sweep (rad) into segment metadata."""
+        import math
+
+        dump = {
+            "unit": 1,
+            "sections": [
+                {
+                    "id": 0,
+                    "type": 0,
+                    "params": {"operation-comment": "CIRC_OP"},
+                    "events": [
+                        {
+                            "type": "onCircular",
+                            "cw": True,
+                            "sx": 20.0, "sy": 0.0, "sz": -5.0,
+                            "x": 20.0, "y": -0.0005, "z": -5.0,
+                            "cx": 0.0, "cy": 0.0, "cz": -5.0,
+                            "radius": 20.0,
+                            "sweep": 2.0 * math.pi,
+                            "fullCircle": True,
+                            "plane": 0,
+                            "feed": 1000.0,
+                            "movement": 2,
+                        },
+                        {
+                            "type": "onCyclePoint",
+                            "x": 0.0, "y": 0.0, "z": -10.0,
+                            "expandedMoves": [
+                                {
+                                    "type": "onCircular",
+                                    "cw": False,
+                                    "sx": 5.0, "sy": 0.0, "sz": -5.0,
+                                    "x": 5.0, "y": 0.0, "z": -10.0,
+                                    "cx": 0.0, "cy": 0.0, "cz": -5.0,
+                                    "radius": 5.0,
+                                    "sweep": 2.0 * math.pi,
+                                    "fullCircle": True,
+                                    "plane": 0,
+                                    "feed": 500.0,
+                                    "movement": 2,
+                                }
+                            ],
+                        },
+                    ],
+                }
+            ],
+        }
+        segs = parse_context_dump(dump)
+        self.assertEqual(len(segs), 2)
+        for seg in segs:
+            self.assertTrue(seg.is_arc)
+            self.assertIs(seg.metadata.get("full_circle"), True)
+            self.assertAlmostEqual(seg.metadata.get("sweep_rad"), 2.0 * math.pi, places=6)
+
 
 if __name__ == "__main__":
     unittest.main()

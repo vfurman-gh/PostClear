@@ -568,6 +568,11 @@ def parse_context_dump(
                         )
                         prev_pt = nxt_pt
                 else:
+                    circ_meta: Dict[str, Any] = {"movement": ev.get("movement")}
+                    if "fullCircle" in ev and ev.get("fullCircle") is not None:
+                        circ_meta["full_circle"] = bool(ev.get("fullCircle"))
+                    if "sweep" in ev and ev.get("sweep") is not None:
+                        circ_meta["sweep_rad"] = abs(float(ev.get("sweep")))
                     _emit_segment(
                         MotionKind.ARC_CW if cw else MotionKind.ARC_CCW,
                         start_pos,
@@ -579,7 +584,7 @@ def parse_context_dump(
                         is_arc=True,
                         arc_center=center_pos,
                         arc_plane=plane_str,
-                        extra_meta={"movement": ev.get("movement")},
+                        extra_meta=circ_meta,
                     )
 
             elif ev_type == "onCyclePoint":
@@ -609,7 +614,7 @@ def parse_context_dump(
 
                 for sub_mv, is_repos in cycle_moves:
                     sub_t = sub_mv.get("type")
-                    if sub_t not in ("onRapid", "onLinear"):
+                    if sub_t not in ("onRapid", "onLinear", "onCircular"):
                         continue
                     if any(k in sub_mv for k in ("sx", "sy", "sz")):
                         s_pos = _to_wcs_pos(
@@ -625,6 +630,44 @@ def parse_context_dump(
                         float(sub_mv.get("z", 0.0)),
                     )
                     prev_sub_pos = e_pos
+                    sub_meta: Dict[str, Any] = {"from_repos": is_repos}
+                    if "movement" in sub_mv and sub_mv.get("movement") is not None:
+                        sub_meta["movement"] = sub_mv.get("movement")
+                    if "rc" in sub_mv and sub_mv.get("rc") is not None:
+                        sub_meta["rc"] = int(sub_mv.get("rc") or 0)
+                    if sub_t == "onCircular":
+                        c_pos = _to_wcs_pos(
+                            float(sub_mv.get("cx", 0.0)),
+                            float(sub_mv.get("cy", 0.0)),
+                            float(sub_mv.get("cz", 0.0)),
+                        )
+                        raw_ev_rpm = float(sub_mv.get("rpm", 0.0)) if sub_mv.get("rpm") else None
+                        f_mmpm, rpm = _calc_move_feed_and_rpm(float(sub_mv.get("feed", 0.0)), s_pos, e_pos, raw_ev_rpm)
+                        rad_mm = float(sub_mv.get("radius", 0.0)) * scale
+                        sw_rad = abs(float(sub_mv.get("sweep", 0.0)))
+                        chord = math.hypot(e_pos.x - s_pos.x, e_pos.y - s_pos.y, e_pos.z - s_pos.z)
+                        dist = max(chord, rad_mm * sw_rad)
+                        duration = (dist / max(1.0, f_mmpm)) * 60.0 if f_mmpm > 0 else 0.0
+                        sub_cw = bool(sub_mv.get("cw", True))
+                        sub_plane = {0: "XY", 1: "ZX", 2: "YZ"}.get(int(sub_mv.get("plane", 0)), default_plane)
+                        if "fullCircle" in sub_mv and sub_mv.get("fullCircle") is not None:
+                            sub_meta["full_circle"] = bool(sub_mv.get("fullCircle"))
+                        if "sweep" in sub_mv and sub_mv.get("sweep") is not None:
+                            sub_meta["sweep_rad"] = sw_rad
+                        _emit_segment(
+                            MotionKind.ARC_CW if sub_cw else MotionKind.ARC_CCW,
+                            s_pos,
+                            e_pos,
+                            f_mmpm,
+                            rpm,
+                            duration,
+                            in_cycle=True,
+                            is_arc=True,
+                            arc_center=c_pos,
+                            arc_plane=sub_plane,
+                            extra_meta=sub_meta,
+                        )
+                        continue
                     is_rap = (sub_t == "onRapid")
                     if is_rap:
                         f_mmpm = default_rapid_feed_mmpm
@@ -634,11 +677,6 @@ def parse_context_dump(
                         f_mmpm, rpm = _calc_move_feed_and_rpm(float(sub_mv.get("feed", 0.0)), s_pos, e_pos, raw_ev_rpm)
                     dist = math.hypot(e_pos.x - s_pos.x, e_pos.y - s_pos.y, e_pos.z - s_pos.z)
                     duration = (dist / max(1.0, f_mmpm)) * 60.0 if f_mmpm > 0 else 0.0
-                    sub_meta: Dict[str, Any] = {"from_repos": is_repos}
-                    if "movement" in sub_mv and sub_mv.get("movement") is not None:
-                        sub_meta["movement"] = sub_mv.get("movement")
-                    if "rc" in sub_mv and sub_mv.get("rc") is not None:
-                        sub_meta["rc"] = int(sub_mv.get("rc") or 0)
                     _emit_segment(
                         MotionKind.RAPID if is_rap else MotionKind.LINEAR,
                         s_pos,
