@@ -678,6 +678,10 @@ def check_stl_stock_alignment(
     return tp_box_log, st_box_log, unmodeled_pattern_secs
 
 
+class UnsupportedMotionError(ValueError):
+    """Raised when strict 3-axis verification encounters tilted or multi-axis/5D motion."""
+
+
 class MillHeightfieldVerifier(BaseVerificationEngine):
     """
     3D Milling In-Process Workpiece (IPW) & Collision Verification Engine using
@@ -698,6 +702,8 @@ class MillHeightfieldVerifier(BaseVerificationEngine):
         collision_lateral_tol_mm: Optional[float] = None,
         min_collision_volume_mm3: float = 0.5,
         min_mrr_duration_sec: float = 0.05,
+        mesh_tol_pad_z_mm: float = 0.05,
+        strict_3axis: bool = False,
     ) -> None:
         super().__init__(min_mrr_duration_sec=min_mrr_duration_sec)
         if np is None:
@@ -715,6 +721,8 @@ class MillHeightfieldVerifier(BaseVerificationEngine):
         self.min_promote_len_mm = min_promote_len_mm
         self.z_tol_mm = float(z_tol_mm)
         self.xy_tol_mm = float(xy_tol_mm)
+        self.mesh_tol_pad_z_mm = float(mesh_tol_pad_z_mm)
+        self.strict_3axis = bool(strict_3axis)
         cell_diag_half = self.grid.cell_size_mm * math.sqrt(2.0) / 2.0
         self.collision_lateral_tol_mm = (
             cell_diag_half if collision_lateral_tol_mm is None else max(0.0, float(collision_lateral_tol_mm))
@@ -747,10 +755,10 @@ class MillHeightfieldVerifier(BaseVerificationEngine):
             self.grid.reset(stock)
             self.has_valid_stock = True
         elif isinstance(stock, SolidMeshStock3D):
-            self.grid.reset_from_solid(stock)
+            self.grid.reset_from_solid(stock, tol_pad_z_mm=self.mesh_tol_pad_z_mm)
             self.has_valid_stock = True
         elif hasattr(stock, "vertices") and hasattr(stock, "indices"):
-            self.grid.reset_from_mesh(stock.vertices, stock.indices)
+            self.grid.reset_from_mesh(stock.vertices, stock.indices, tol_pad_z_mm=self.mesh_tol_pad_z_mm)
             self.has_valid_stock = True
         elif hasattr(stock, "x_min") and hasattr(stock, "z_max"):
             x_min, x_max = float(stock.x_min), float(stock.x_max)
@@ -984,6 +992,12 @@ class MillHeightfieldVerifier(BaseVerificationEngine):
 
         meta = move.metadata or {}
         if bool(meta.get("tilted_section", False)) or bool(meta.get("multi_axis", False)):
+            if self.strict_3axis:
+                raise UnsupportedMotionError(
+                    f"Unsupported non-3-axis motion on op '{move.op_id}' (segment {move.segment_id}): "
+                    f"tilted_section={bool(meta.get('tilted_section', False))}, "
+                    f"multi_axis={bool(meta.get('multi_axis', False))}."
+                )
             sec_idx = meta.get("sec_idx", move.sec_id)
             event_idx = meta.get("event_idx")
             if event_idx is None:
@@ -1142,19 +1156,32 @@ class MillHeightfieldVerifier(BaseVerificationEngine):
                                 sec_z_bot = z_h_bot + np.float32(c_len)
                                 z_holder_env_col = np.where(col_sec, np.minimum(z_holder_env_col, sec_z_bot), z_holder_env_col)
 
-                        # Holder strike: stock top is higher than holder envelope bottom
-                        holder_penetration = sub_H_s - z_holder_env_col
-                        holder_strike_mask = np.isfinite(z_holder_env_col) & (holder_penetration > self.z_tol_mm)
+                        # Holder strike: stock top is higher than holder envelope bottom (clipped to stock floor)
+                        z_holder_lo = np.maximum(z_holder_env_col, np.float32(self.grid.z_floor))
+                        holder_penetration = sub_H_s - z_holder_lo
+                        holder_strike_mask = (
+                            np.isfinite(z_holder_env_col)
+                            & (sub_H_s > self.grid.z_floor + self.z_tol_mm)
+                            & (holder_penetration > self.z_tol_mm)
+                        )
 
                         if np.any(holder_strike_mask):
                             max_pen = float(np.max(holder_penetration[holder_strike_mask]))
                             pen_vol = float(np.sum(holder_penetration[holder_strike_mask])) * self.grid.cell_area_mm2
                             if pen_vol >= self.min_collision_volume_mm3:
+                                pen_masked = np.where(holder_strike_mask, holder_penetration, -np.inf)
+                                hit_flat = int(np.argmax(pen_masked))
+                                hit_r, hit_c = divmod(hit_flat, sub_H_s.shape[1])
+                                contact_pt = Vector3D(
+                                    float(X_h[hit_r, hit_c]),
+                                    float(Y_h[hit_r, hit_c]),
+                                    float(sub_H_s[hit_r, hit_c]),
+                                )
                                 col = CollisionRecord(
                                     segment_id=move.segment_id,
                                     kind=CollisionKind.HOLDER_STRIKE,
                                     timestamp_sec=self.current_time_sec,
-                                    contact_point=Vector3D(p2.x, p2.y, float(p2.z + body_len)),
+                                    contact_point=contact_pt,
                                     penetration_volume_mm3=pen_vol,
                                     description=(
                                         f"Toolholder collided with uncut stock (max penetration: {max_pen:.3f} mm, "
@@ -1169,41 +1196,55 @@ class MillHeightfieldVerifier(BaseVerificationEngine):
                                 move_collisions.append(col)
 
         # Shank rub check: band from tip + flute_len up to holder bottom using shaft radius
-        if move.motion != MotionKind.RAPID:
-            core_sub_max = float(np.max(sub_H))
-            z_shank_min = float(np.float32(z_tip_min + flute_len)) - 1e-3
-            if core_sub_max > (z_shank_min + self.z_tol_mm):
-                if L2 < 1e-10:
-                    z_holder_bottom = np.full(dist_cutter.shape, z_tip_min + body_len, dtype=np.float32)
-                    z_shank_bottom = np.full(dist_cutter.shape, z_tip_min + flute_len, dtype=np.float32)
-                else:
-                    z_tip_s = p1.z + t_param * (p2.z - p1.z)
-                    z_holder_bottom = (z_tip_s + body_len).astype(np.float32)
-                    z_shank_bottom = (z_tip_s + flute_len).astype(np.float32)
-                mask_shank_col = dist_cutter <= (shank_r - self.collision_lateral_tol_mm)
-                shank_top_in_stock = np.minimum(sub_H, z_holder_bottom)
-                shank_rub_penetration = shank_top_in_stock - z_shank_bottom
-                shank_rub_mask = mask_shank_col & (shank_rub_penetration > self.z_tol_mm)
-                if np.any(shank_rub_mask):
-                    max_pen = float(np.max(shank_rub_penetration[shank_rub_mask]))
-                    pen_vol = float(np.sum(shank_rub_penetration[shank_rub_mask])) * self.grid.cell_area_mm2
-                    if pen_vol >= self.min_collision_volume_mm3:
-                        col = CollisionRecord(
-                            segment_id=move.segment_id,
-                            kind=CollisionKind.SHANK_RUB,
-                            timestamp_sec=self.current_time_sec,
-                            contact_point=Vector3D(p2.x, p2.y, float(p2.z + flute_len)),
-                            penetration_volume_mm3=pen_vol,
-                            description=(
-                                f"Unfluted tool shank rubbed into raw stock (depth exceeded flute by {max_pen:.3f} mm)"
-                            ),
-                            op_id=move.op_id,
-                            sec_idx=sec_idx,
-                            event_idx=event_idx,
-                        )
-                        if record_metrics:
-                            self.collisions.append(col)
-                        move_collisions.append(col)
+        # Checked on both feed and rapid moves, with contact point at the struck stock cell.
+        core_sub_max = float(np.max(sub_H))
+        z_shank_min = float(np.float32(z_tip_min + flute_len)) - 1e-3
+        if core_sub_max > (z_shank_min + self.z_tol_mm) and core_sub_max > (self.grid.z_floor + self.z_tol_mm):
+            if L2 < 1e-10:
+                z_holder_bottom = np.full(dist_cutter.shape, z_tip_min + body_len, dtype=np.float32)
+                z_shank_bottom = np.full(dist_cutter.shape, z_tip_min + flute_len, dtype=np.float32)
+            else:
+                z_tip_s = p1.z + t_param * (p2.z - p1.z)
+                z_holder_bottom = (z_tip_s + body_len).astype(np.float32)
+                z_shank_bottom = (z_tip_s + flute_len).astype(np.float32)
+            mask_shank_col = dist_cutter <= (shank_r - self.collision_lateral_tol_mm)
+            shank_top_in_stock = np.minimum(sub_H, z_holder_bottom)
+            z_shank_lo = np.maximum(z_shank_bottom, np.float32(self.grid.z_floor))
+            shank_rub_penetration = shank_top_in_stock - z_shank_lo
+            shank_rub_mask = (
+                mask_shank_col
+                & (sub_H > self.grid.z_floor + self.z_tol_mm)
+                & (shank_rub_penetration > self.z_tol_mm)
+            )
+            if np.any(shank_rub_mask):
+                max_pen = float(np.max(shank_rub_penetration[shank_rub_mask]))
+                pen_vol = float(np.sum(shank_rub_penetration[shank_rub_mask])) * self.grid.cell_area_mm2
+                if pen_vol >= self.min_collision_volume_mm3:
+                    X_s, Y_s = self.grid.get_mesh_coordinates(col_min, col_max, row_min, row_max)
+                    pen_masked = np.where(shank_rub_mask, shank_rub_penetration, -np.inf)
+                    hit_flat = int(np.argmax(pen_masked))
+                    hit_r, hit_c = divmod(hit_flat, sub_H.shape[1])
+                    contact_pt = Vector3D(
+                        float(X_s[hit_r, hit_c]),
+                        float(Y_s[hit_r, hit_c]),
+                        float(sub_H[hit_r, hit_c]),
+                    )
+                    col = CollisionRecord(
+                        segment_id=move.segment_id,
+                        kind=CollisionKind.SHANK_RUB,
+                        timestamp_sec=self.current_time_sec,
+                        contact_point=contact_pt,
+                        penetration_volume_mm3=pen_vol,
+                        description=(
+                            f"Unfluted tool shank rubbed into raw stock (depth exceeded flute by {max_pen:.3f} mm)"
+                        ),
+                        op_id=move.op_id,
+                        sec_idx=sec_idx,
+                        event_idx=event_idx,
+                    )
+                    if record_metrics:
+                        self.collisions.append(col)
+                    move_collisions.append(col)
 
         # ---------------------------------------------------------------------
         # 4. Rapid Move Collision (RAPID_INTO_STOCK)

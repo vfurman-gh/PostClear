@@ -583,7 +583,8 @@ def parse_context_dump(
                     )
 
             elif ev_type == "onCyclePoint":
-                # Use pre-captured expandedMoves to simulate full physical hole/cycle trajectory in IPW
+                # Use pre-captured reposMoves + afterReposMoves/expandedMoves to simulate
+                # full physical hole/cycle trajectory in IPW while preserving movement metadata.
                 if any(k in ev for k in ("sx", "sy", "sz")):
                     prev_sub_pos = _to_wcs_pos(
                         float(ev.get("sx", 0.0)),
@@ -596,7 +597,17 @@ def parse_context_dump(
                     init_p = sec.get("initialPosition", {"x": 0.0, "y": 0.0, "z": 0.0})
                     prev_sub_pos = _to_wcs_pos(float(init_p["x"]), float(init_p["y"]), float(init_p["z"]))
 
-                for sub_mv in ev.get("expandedMoves", []):
+                repos_list = ev.get("reposMoves") or []
+                if repos_list:
+                    cycle_moves: List[Tuple[Dict[str, Any], bool]] = [(m, True) for m in repos_list]
+                    follow_moves = ev.get("afterReposMoves")
+                    if follow_moves is None:
+                        follow_moves = ev.get("expandedMoves") or []
+                    cycle_moves.extend((m, False) for m in follow_moves)
+                else:
+                    cycle_moves = [(m, False) for m in (ev.get("expandedMoves") or [])]
+
+                for sub_mv, is_repos in cycle_moves:
                     sub_t = sub_mv.get("type")
                     if sub_t not in ("onRapid", "onLinear"):
                         continue
@@ -623,6 +634,11 @@ def parse_context_dump(
                         f_mmpm, rpm = _calc_move_feed_and_rpm(float(sub_mv.get("feed", 0.0)), s_pos, e_pos, raw_ev_rpm)
                     dist = math.hypot(e_pos.x - s_pos.x, e_pos.y - s_pos.y, e_pos.z - s_pos.z)
                     duration = (dist / max(1.0, f_mmpm)) * 60.0 if f_mmpm > 0 else 0.0
+                    sub_meta: Dict[str, Any] = {"from_repos": is_repos}
+                    if "movement" in sub_mv and sub_mv.get("movement") is not None:
+                        sub_meta["movement"] = sub_mv.get("movement")
+                    if "rc" in sub_mv and sub_mv.get("rc") is not None:
+                        sub_meta["rc"] = int(sub_mv.get("rc") or 0)
                     _emit_segment(
                         MotionKind.RAPID if is_rap else MotionKind.LINEAR,
                         s_pos,
@@ -631,7 +647,39 @@ def parse_context_dump(
                         rpm,
                         duration,
                         in_cycle=True,
+                        extra_meta=sub_meta,
                     )
+
+            elif ev_type in ("onRapid5D", "onLinear5D"):
+                start_pos = _to_wcs_pos(
+                    float(ev.get("sx", 0.0)),
+                    float(ev.get("sy", 0.0)),
+                    float(ev.get("sz", 0.0)),
+                )
+                end_pos = _to_wcs_pos(
+                    float(ev.get("x", 0.0)),
+                    float(ev.get("y", 0.0)),
+                    float(ev.get("z", 0.0)),
+                )
+                dist = math.hypot(end_pos.x - start_pos.x, end_pos.y - start_pos.y, end_pos.z - start_pos.z)
+                is_rap_5d = ev_type == "onRapid5D"
+                if is_rap_5d:
+                    f_mmpm = default_rapid_feed_mmpm
+                    rpm = float(ev.get("rpm", spindle_rpm) or spindle_rpm)
+                else:
+                    raw_ev_rpm = float(ev.get("rpm", 0.0)) if ev.get("rpm") else None
+                    f_mmpm, rpm = _calc_move_feed_and_rpm(float(ev.get("feed", 0.0)), start_pos, end_pos, raw_ev_rpm)
+                duration = (dist / max(1.0, f_mmpm)) * 60.0 if f_mmpm > 0 else 0.0
+                _emit_segment(
+                    MotionKind.RAPID if is_rap_5d else MotionKind.LINEAR,
+                    start_pos,
+                    end_pos,
+                    f_mmpm,
+                    rpm,
+                    duration,
+                    in_cycle=in_cycle_active,
+                    extra_meta={"multi_axis": True, "movement": ev.get("movement")},
+                )
 
             elif ev_type == "onDwell":
                 dwell_sec = float(ev.get("sec", 0.0))
