@@ -19,6 +19,7 @@ Orchestrates the G-code-dialect-independent flow:
 """
 
 import glob
+import hashlib
 import json
 import math
 import os
@@ -346,18 +347,16 @@ def get_post_search_dirs_by_tier(
             lst.append(norm)
 
     # --- Tier 1: User / Personal / Cloud Post Directories ---
+    # Personal/local & cloud post libraries first, Fusion's internal CAM/cache/posts last.
     _add(user_dirs, os.path.expanduser("~/Library/Application Support/Autodesk/Fusion 360 CAM/Posts"))
     _add(user_dirs, os.path.expanduser("~/Library/Application Support/Autodesk/Autodesk Fusion 360/CAM/Posts"))
-    _add(user_dirs, os.path.expanduser("~/Library/Application Support/Autodesk/Autodesk Fusion 360/CAM/cache/posts"))
 
     appdata = os.environ.get("APPDATA", "")
     if appdata:
         _add(user_dirs, os.path.join(appdata, "Autodesk", "Fusion 360 CAM", "Posts"))
         _add(user_dirs, os.path.join(appdata, "Autodesk", "Autodesk Fusion 360", "CAM", "Posts"))
-    localappdata = os.environ.get("LOCALAPPDATA", "")
-    if localappdata:
-        _add(user_dirs, os.path.join(localappdata, "Autodesk", "Autodesk Fusion 360", "CAM", "cache", "posts"))
 
+    localappdata = os.environ.get("LOCALAPPDATA", "")
     for pattern in (
         os.path.expanduser("~/Library/Application Support/Autodesk/Autodesk Fusion 360/*/W.login/*/CAMPosts"),
         os.path.join(localappdata, "Autodesk", "Autodesk Fusion 360", "*", "W.login", "*", "CAMPosts") if localappdata else "",
@@ -365,6 +364,10 @@ def get_post_search_dirs_by_tier(
         if pattern:
             for cd in glob.glob(pattern):
                 _add(user_dirs, cd)
+
+    _add(user_dirs, os.path.expanduser("~/Library/Application Support/Autodesk/Autodesk Fusion 360/CAM/cache/posts"))
+    if localappdata:
+        _add(user_dirs, os.path.join(localappdata, "Autodesk", "Autodesk Fusion 360", "CAM", "cache", "posts"))
 
     # --- Tier 2: System Post Directories ---
     try:
@@ -456,6 +459,59 @@ def resolve_post_file(
     return None
 
 
+def _is_fusion_post_cache_dir(path: str) -> bool:
+    """Return True if path points to Fusion's internal CAM/cache/posts directory."""
+    if not path:
+        return False
+    parts = [p.lower() for p in re.split(r"[\\/]+", os.path.normpath(path)) if p]
+    return len(parts) >= 3 and parts[-3:] == ["cam", "cache", "posts"]
+
+
+def _file_url_to_path(u_str: str) -> str:
+    """Convert a file:// URL (POSIX or Windows file:///C:/... or file://C:\\...) to a local path."""
+    raw = urllib.parse.unquote(u_str[len("file://"):])
+    if raw.lower().startswith("localhost/"):
+        raw = raw[len("localhost"):]
+    if os.name == "nt" and len(raw) >= 3 and raw[0] == "/" and raw[2] == ":":
+        raw = raw[1:]
+    return raw
+
+
+def _file_sha256(path: str) -> Optional[str]:
+    """Return hex SHA-256 digest of a file, or None if unreadable."""
+    try:
+        h = hashlib.sha256()
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(65536), b""):
+                h.update(chunk)
+        return h.hexdigest()
+    except Exception:
+        return None
+
+
+def _dedupe_identical_matches(matched_files: Sequence[str], preferred_dirs: Sequence[str]) -> List[str]:
+    """
+    If all matched candidate files are byte-for-byte identical, return a single
+    deterministic winner (preferring earlier directories in preferred_dirs).
+    Otherwise return all candidates sorted so the caller raises an ambiguity error.
+    """
+    unique = sorted(set(matched_files))
+    if len(unique) <= 1:
+        return unique
+    digests = {_file_sha256(p) for p in unique}
+    if None not in digests and len(digests) == 1:
+        dir_rank = {os.path.normcase(os.path.normpath(os.path.abspath(d))): idx for idx, d in enumerate(preferred_dirs)}
+        winner = min(
+            unique,
+            key=lambda p: (
+                dir_rank.get(os.path.normcase(os.path.normpath(os.path.dirname(os.path.abspath(p)))), len(dir_rank)),
+                p,
+            ),
+        )
+        return [winner]
+    return unique
+
+
 def resolve_vendor_post_path(
     program: Any = None,
     is_turning: Optional[bool] = None,
@@ -489,7 +545,7 @@ def resolve_vendor_post_path(
         if hasattr(post_cfg, "url") and post_cfg.url:
             u_str = post_cfg.url.toString() if hasattr(post_cfg.url, "toString") else str(post_cfg.url)
             if u_str and u_str.startswith("file://"):
-                f_path = urllib.parse.unquote(u_str[len("file://"):])
+                f_path = _file_url_to_path(u_str)
                 if os.path.isfile(f_path):
                     if is_post_compatible(f_path, is_turning):
                         dbg_log(f"_ResolveBasePostPath: authoritative exact path via url file:// -> {f_path}")
@@ -506,7 +562,7 @@ def resolve_vendor_post_path(
     if hasattr(post_cfg, "url") and post_cfg.url:
         u_str = post_cfg.url.toString() if hasattr(post_cfg.url, "toString") else str(post_cfg.url)
         if u_str:
-            candidates.append(os.path.basename(u_str))
+            candidates.append(urllib.parse.unquote(os.path.basename(u_str.split("?")[0])))
 
     user_dirs, sys_dirs, addon_dirs = (
         search_dirs_by_tier
@@ -517,8 +573,11 @@ def resolve_vendor_post_path(
             else get_post_search_dirs_by_tier(addon_dir=addon_dir)
         )
     )
+    primary_user_dirs = [d for d in user_dirs if not _is_fusion_post_cache_dir(d)]
+    cache_user_dirs = [d for d in user_dirs if _is_fusion_post_cache_dir(d)]
     tiers = [
-        ("user/cloud", user_dirs),
+        ("user/cloud", primary_user_dirs),
+        ("user/cloud cache", cache_user_dirs),
         ("system", sys_dirs),
         ("add-on", addon_dirs),
     ]
@@ -529,7 +588,7 @@ def resolve_vendor_post_path(
 
         # A. Basename search within this tier
         for cand in candidates:
-            bname = os.path.basename(cand).split("?")[0].strip()
+            bname = urllib.parse.unquote(os.path.basename(cand).split("?")[0]).strip()
             if not bname:
                 continue
             names_to_try = [bname]
@@ -543,12 +602,16 @@ def resolve_vendor_post_path(
                     if os.path.isfile(p_try) and is_post_compatible(p_try, is_turning):
                         matched_files.add(os.path.abspath(p_try))
 
-            if len(matched_files) == 1:
-                res = list(matched_files)[0]
-                dbg_log(f"_ResolveBasePostPath: matched {bname} in {tier_name} -> {res}")
+            resolved_matches = _dedupe_identical_matches(sorted(matched_files), sdirs)
+            if len(resolved_matches) == 1:
+                res = resolved_matches[0]
+                if len(matched_files) > 1:
+                    dbg_log(f"_ResolveBasePostPath: deduplicated {len(matched_files)} identical matches for {bname} in {tier_name} -> {res}")
+                else:
+                    dbg_log(f"_ResolveBasePostPath: matched {bname} in {tier_name} -> {res}")
                 return res
-            elif len(matched_files) > 1:
-                cand_list = ", ".join(f"'{p}'" for p in sorted(matched_files))
+            elif len(resolved_matches) > 1:
+                cand_list = ", ".join(f"'{p}'" for p in resolved_matches)
                 raise ValueError(
                     f"Ambiguous post processor match for '{bname}' in {tier_name} post directories: "
                     f"multiple compatible candidate files found ({cand_list}). Please specify an exact path."
@@ -581,12 +644,16 @@ def resolve_vendor_post_path(
                 except Exception:
                     pass
 
-            if len(matched_files) == 1:
-                res = list(matched_files)[0]
-                dbg_log(f"_ResolveBasePostPath: matched description '{cand}' in {tier_name} -> {res}")
+            resolved_matches = _dedupe_identical_matches(sorted(matched_files), sdirs)
+            if len(resolved_matches) == 1:
+                res = resolved_matches[0]
+                if len(matched_files) > 1:
+                    dbg_log(f"_ResolveBasePostPath: deduplicated {len(matched_files)} identical matches for description '{cand}' in {tier_name} -> {res}")
+                else:
+                    dbg_log(f"_ResolveBasePostPath: matched description '{cand}' in {tier_name} -> {res}")
                 return res
-            elif len(matched_files) > 1:
-                cand_list = ", ".join(f"'{p}'" for p in sorted(matched_files))
+            elif len(resolved_matches) > 1:
+                cand_list = ", ".join(f"'{p}'" for p in resolved_matches)
                 raise ValueError(
                     f"Ambiguous post processor match for description '{cand}' in {tier_name} post directories: "
                     f"multiple compatible candidate files found ({cand_list}). Please specify an exact path."

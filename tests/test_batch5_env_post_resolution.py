@@ -310,6 +310,155 @@ class TestBatch5BasePostResolution(unittest.TestCase):
                 self.assertIn(os.path.abspath(post1), err_msg)
                 self.assertIn(os.path.abspath(post2), err_msg)
 
+    def test_h4_user_posts_preferred_over_fusion_cache_posts(self):
+        """Verify user Posts directory takes precedence over Fusion CAM/cache/posts (identical or stale cache)."""
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            user_posts = os.path.join(tmp_dir, "Roaming", "Autodesk", "Fusion 360 CAM", "Posts")
+            cache_posts = os.path.join(tmp_dir, "Local", "Autodesk", "Autodesk Fusion 360", "CAM", "cache", "posts")
+            os.makedirs(user_posts)
+            os.makedirs(cache_posts)
+
+            user_cps = os.path.join(user_posts, "acurite millpwr g2.cps")
+            cache_cps = os.path.join(cache_posts, "acurite millpwr g2.cps")
+
+            with open(user_cps, "w", encoding="utf-8") as f:
+                f.write('capabilities = CAPABILITY_MILLING;\ndescription = "ACU-RITE MILLPWR G2";\n// user version\n')
+            with open(cache_cps, "w", encoding="utf-8") as f:
+                f.write('capabilities = CAPABILITY_MILLING;\ndescription = "ACU-RITE MILLPWR G2";\n// stale cache\n')
+
+            class MockPostCfg:
+                postPath = None
+                location = None
+                name = None
+                description = "ACU-RITE MILLPWR G2"
+                url = None
+
+            class MockProgram:
+                postConfiguration = MockPostCfg()
+
+            with patch("PostClear._GetPostSearchDirsByTier", return_value=([user_posts, cache_posts], [], [])):
+                resolved = PostClear._ResolveBasePostPath(MockProgram(), is_turning=False)
+                self.assertEqual(resolved, os.path.abspath(user_cps))
+
+    def test_h4_cache_posts_fallback_when_not_in_user_posts(self):
+        """Verify CAM/cache/posts still resolves when the post only exists in cache (and beats system posts)."""
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            user_posts = os.path.join(tmp_dir, "Roaming", "Autodesk", "Fusion 360 CAM", "Posts")
+            cache_posts = os.path.join(tmp_dir, "Local", "Autodesk", "Autodesk Fusion 360", "CAM", "cache", "posts")
+            sys_posts = os.path.join(tmp_dir, "System", "Posts")
+            os.makedirs(user_posts)
+            os.makedirs(cache_posts)
+            os.makedirs(sys_posts)
+
+            cache_cps = os.path.join(cache_posts, "acurite millpwr g2.cps")
+            sys_cps = os.path.join(sys_posts, "acurite millpwr g2.cps")
+            with open(cache_cps, "w", encoding="utf-8") as f:
+                f.write('capabilities = CAPABILITY_MILLING;\ndescription = "ACU-RITE MILLPWR G2";\n')
+            with open(sys_cps, "w", encoding="utf-8") as f:
+                f.write('capabilities = CAPABILITY_MILLING;\ndescription = "ACU-RITE MILLPWR G2";\n// sys\n')
+
+            class MockPostCfg:
+                postPath = None
+                location = None
+                name = None
+                description = "ACU-RITE MILLPWR G2"
+                url = None
+
+            class MockProgram:
+                postConfiguration = MockPostCfg()
+
+            with patch("PostClear._GetPostSearchDirsByTier", return_value=([user_posts, cache_posts], [sys_posts], [])):
+                resolved = PostClear._ResolveBasePostPath(MockProgram(), is_turning=False)
+                self.assertEqual(resolved, os.path.abspath(cache_cps))
+
+    def test_h4_identical_copies_in_same_tier_deduplicated(self):
+        """Verify byte-for-byte identical copies in the same tier resolve deterministically without ambiguity."""
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            user_dir1 = os.path.join(tmp_dir, "user1")
+            user_dir2 = os.path.join(tmp_dir, "user2")
+            os.makedirs(user_dir1)
+            os.makedirs(user_dir2)
+
+            content = 'capabilities = CAPABILITY_MILLING;\ndescription = "ACU-RITE MILLPWR G2";\n'
+            post1 = os.path.join(user_dir1, "acurite millpwr g2.cps")
+            post2 = os.path.join(user_dir2, "acurite millpwr g2.cps")
+            with open(post1, "w", encoding="utf-8") as f:
+                f.write(content)
+            with open(post2, "w", encoding="utf-8") as f:
+                f.write(content)
+
+            class MockPostCfg:
+                postPath = None
+                location = None
+                name = "acurite millpwr g2"
+                description = "ACU-RITE MILLPWR G2"
+                url = None
+
+            class MockProgram:
+                postConfiguration = MockPostCfg()
+
+            with patch("PostClear._GetPostSearchDirsByTier", return_value=([user_dir1, user_dir2], [], [])):
+                resolved = PostClear._ResolveBasePostPath(MockProgram(), is_turning=False)
+                self.assertEqual(resolved, os.path.abspath(post1))
+
+    def test_h4_file_triple_slash_url_with_spaces_authoritative(self):
+        """Verify RFC 8089 file:/// URL with URL-encoded spaces resolves authoritatively on Windows and POSIX."""
+        import urllib.parse
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            cps_path = os.path.join(tmp_dir, "acurite millpwr g2.cps")
+            with open(cps_path, "w", encoding="utf-8") as f:
+                f.write('capabilities = CAPABILITY_MILLING;\ndescription = "ACU-RITE MILLPWR G2";\n')
+
+            posix_path = cps_path.replace("\\", "/")
+            if not posix_path.startswith("/"):
+                posix_path = "/" + posix_path
+            url_str = "file://" + urllib.parse.quote(posix_path, safe="/:")
+
+            class MockUrl:
+                def toString(self):
+                    return url_str
+
+            class MockPostCfg:
+                postPath = None
+                location = None
+                name = None
+                description = None
+                url = MockUrl()
+
+            class MockProgram:
+                postConfiguration = MockPostCfg()
+
+            resolved = PostClear._ResolveBasePostPath(MockProgram(), is_turning=False)
+            self.assertEqual(resolved, os.path.abspath(cps_path))
+
+    def test_h4_url_encoded_basename_candidate_matches(self):
+        """Verify URL-encoded basenames like local://acurite%20millpwr%20g2.cps match by basename."""
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            user_posts = os.path.join(tmp_dir, "Posts")
+            os.makedirs(user_posts)
+            cps_path = os.path.join(user_posts, "acurite millpwr g2.cps")
+            with open(cps_path, "w", encoding="utf-8") as f:
+                f.write('capabilities = CAPABILITY_MILLING;\ndescription = "Unrelated Description";\n')
+
+            class MockUrl:
+                def toString(self):
+                    return "local://acurite%20millpwr%20g2.cps"
+
+            class MockPostCfg:
+                postPath = None
+                location = None
+                name = None
+                description = None
+                url = MockUrl()
+
+            class MockProgram:
+                postConfiguration = MockPostCfg()
+
+            with patch("PostClear._GetPostSearchDirsByTier", return_value=([user_posts], [], [])):
+                resolved = PostClear._ResolveBasePostPath(MockProgram(), is_turning=False)
+                self.assertEqual(resolved, os.path.abspath(cps_path))
+
 
 class TestBatch5DumperConfigSecurity(unittest.TestCase):
     """M1 tests: 0o700 permissions, isolated DUMPER_CONFIG_PATH, no $TMPDIR//tmp leakage."""
