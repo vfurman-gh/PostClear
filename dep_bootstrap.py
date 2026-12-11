@@ -137,6 +137,20 @@ def get_abi_packages_dir(
     return os.path.join(addon_dir, "packages", get_abi_tag(py_ver=py_ver, plat=plat, machine=machine))
 
 
+def _is_readable_pkg_entry(base_dir: str, pkg: str) -> bool:
+    """Return True if base_dir/pkg exists and can actually be read/listed."""
+    p = os.path.join(base_dir, pkg)
+    if not os.path.exists(p):
+        return False
+    if os.path.isdir(p):
+        try:
+            os.listdir(p)
+            return True
+        except OSError:
+            return False
+    return os.access(p, os.R_OK)
+
+
 def configure_packages_sys_path(addon_dir: str) -> List[str]:
     """Ensure the ABI-scoped (or legacy flat) packages folder is present on sys.path."""
     added: List[str] = []
@@ -146,7 +160,7 @@ def configure_packages_sys_path(addon_dir: str) -> List[str]:
     abi_dir = get_abi_packages_dir(addon_dir)
     flat_dir = os.path.join(addon_dir, "packages")
     abi_populated = os.path.isdir(abi_dir) and any(
-        os.path.exists(os.path.join(abi_dir, pkg)) for pkg in REQUIRED_RUNTIME_PACKAGES
+        _is_readable_pkg_entry(abi_dir, pkg) for pkg in REQUIRED_RUNTIME_PACKAGES
     )
     if abi_populated:
         while flat_dir in sys.path:
@@ -159,7 +173,7 @@ def configure_packages_sys_path(addon_dir: str) -> List[str]:
         return added
 
     if os.path.isdir(flat_dir) and any(
-        os.path.exists(os.path.join(flat_dir, pkg)) for pkg in ("numpy", "shapely")
+        _is_readable_pkg_entry(flat_dir, pkg) for pkg in ("numpy", "shapely")
     ):
         while flat_dir in sys.path:
             sys.path.remove(flat_dir)
