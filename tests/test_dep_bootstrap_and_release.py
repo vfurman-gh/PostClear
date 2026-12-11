@@ -550,10 +550,13 @@ class TestDepBootstrapAndRelease(unittest.TestCase):
                 sys.modules.update(saved_modules)
 
     def test_build_release_creates_script_free_runtime_zip(self):
+        import json as _json
+        with open(os.path.join(REPO_ROOT, "PostClear.manifest"), "r", encoding="utf-8") as mf:
+            expected_ver = _json.load(mf)["version"]
         with tempfile.TemporaryDirectory() as out_dir:
             zip_path = build_release.build_release(source_dir=REPO_ROOT, output_dir=out_dir)
             self.assertTrue(os.path.isfile(zip_path))
-            self.assertEqual(os.path.basename(zip_path), "PostClear-v3.0.0.zip")
+            self.assertEqual(os.path.basename(zip_path), f"PostClear-v{expected_ver}.zip")
 
             with zipfile.ZipFile(zip_path, "r") as zf:
                 names = set(zf.namelist())
@@ -588,7 +591,7 @@ class TestDepBootstrapAndRelease(unittest.TestCase):
                 import uuid as _uuid
                 manifest = _json.loads(zf.read("PostClear/PostClear.manifest").decode("utf-8"))
                 self.assertEqual(manifest["author"], "Vadim Furman, agy")
-                self.assertEqual(manifest["version"], "3.0.0")
+                self.assertEqual(manifest["version"], expected_ver)
                 self.assertNotEqual(manifest["id"], "fec886de-a491-46e4-84c5-2bc0d4549040")
                 parsed_uuid = _uuid.UUID(manifest["id"])
                 self.assertEqual(parsed_uuid.version, 4)

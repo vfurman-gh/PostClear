@@ -552,7 +552,7 @@ class TestUniversalReplayerPromotions(unittest.TestCase):
             # Create a wrapped vendor post that activates dog-leg rapids in onOpen()
             dog_leg_post = os.path.join(tmp_dir, "dog_leg_vendor.cps")
             with open(dog_leg_post, "w", encoding="utf-8") as f:
-                f.write(f'include("{self.base_cps}");\n')
+                f.write(f'include({json.dumps(self.base_cps)});\n')
                 f.write('var _origOnOpen = onOpen;\n')
                 f.write('onOpen = function() {\n')
                 f.write('  if (_origOnOpen) _origOnOpen();\n')

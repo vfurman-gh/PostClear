@@ -3498,11 +3498,11 @@ def _OpenFile(path):
     """Open a file in the OS viewer. Returns None on success or an error string."""
     _dbg_global(f"_OpenFile: requested for '{path}' (exists={os.path.exists(path)})")
     try:
-        if hasattr(os, "startfile"):
-            os.startfile(path)
-            _dbg_global(f"_OpenFile: os.startfile succeeded for '{path}'")
-            return None
         if sys.platform == "win32":
+            if hasattr(os, "startfile"):
+                os.startfile(path)
+                _dbg_global(f"_OpenFile: os.startfile succeeded for '{path}'")
+                return None
             subprocess.run(["cmd", "/c", "start", "", path], check=True)
             _dbg_global(f"_OpenFile: cmd start succeeded for '{path}'")
             return None

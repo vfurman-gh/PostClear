@@ -748,6 +748,10 @@ class TestBatch6RemainingItems(unittest.TestCase):
         mock_proc.__enter__.return_value = mock_proc
 
         with patch("sys.platform", "win32"), \
+             patch("sys.executable", r"C:\Python312\python.exe"), \
+             patch("sys.prefix", r"C:\Python312"), \
+             patch("sys.base_prefix", r"C:\Python312"), \
+             patch("sys.path", []), \
              patch("os.environ", {}), \
              patch("subprocess.Popen", return_value=mock_proc) as mock_popen, \
              patch("os.path.isdir", return_value=True):
@@ -798,7 +802,16 @@ class TestBatch6RemainingItems(unittest.TestCase):
             with open(p, "rb") as f:
                 content = f.read()
             self.assertNotIn(b"\r\r\n", content, f"{rel} contains \\r\\r\\n")
-            self.assertNotIn(b"\r\n", content, f"{rel} contains \\r\\n")
+            if os.name != "nt":
+                self.assertNotIn(b"\r\n", content, f"{rel} contains \\r\\n")
+            else:
+                # On Windows, git core.autocrlf may check out CRLF; ensure no mixed LF/CRLF endings
+                crlf_count = content.count(b"\r\n")
+                lf_only_count = content.count(b"\n") - crlf_count
+                self.assertTrue(
+                    crlf_count == 0 or lf_only_count == 0,
+                    f"{rel} has mixed line endings ({crlf_count} CRLF, {lf_only_count} LF-only)",
+                )
 
 
 if __name__ == "__main__":

@@ -472,9 +472,11 @@ class TestBatch5DumperConfigSecurity(unittest.TestCase):
                 cfg_path = PostClear._WriteDumperConfig(base_post_path=tmp_cps.name)
                 self.assertTrue(os.path.isfile(cfg_path))
                 dir_path = os.path.dirname(cfg_path)
-                # Check filesystem permission bits
-                mode = stat.S_IMODE(os.stat(dir_path).st_mode)
-                self.assertEqual(mode, 0o700, f"Expected 0o700 directory mode, got {oct(mode)}")
+                self.assertTrue(os.path.isdir(dir_path))
+                # Check POSIX filesystem permission bits (Windows does not enforce POSIX group/other bits)
+                if os.name != "nt":
+                    mode = stat.S_IMODE(os.stat(dir_path).st_mode)
+                    self.assertEqual(mode, 0o700, f"Expected 0o700 directory mode, got {oct(mode)}")
         finally:
             if orig_env is None:
                 os.environ.pop("DUMPER_CONFIG_PATH", None)

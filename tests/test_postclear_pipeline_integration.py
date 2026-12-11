@@ -3421,8 +3421,10 @@ class TestPostClearPipelineIntegration(unittest.TestCase):
                 with open(temp_log, "r", encoding="utf-8") as f:
                     log_text = f.read()
 
+                with open(os.path.join(PostClear.constAddonDir, "PostClear.manifest"), "r", encoding="utf-8") as mf:
+                    expected_ver = json.load(mf)["version"]
                 self.assertIn("=== PostClear Diagnostic Log ===", log_text)
-                self.assertIn("Add-In: version=3.0.0", log_text)
+                self.assertIn(f"Add-In: version={expected_ver}", log_text)
                 self.assertIn("Fusion 360: version=2.0.20999", log_text)
                 self.assertIn("product=Autodesk Fusion", log_text)
                 self.assertIn("doc='TestBracket', units=in", log_text)
